@@ -1,166 +1,204 @@
+@file:Suppress("UnstableApiUsage")
+
 import org.gradle.api.DefaultTask
 import org.gradle.api.Plugin
 import org.gradle.api.Project
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.Internal   // <-- ADD THIS LINE
+import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.TaskAction
-import org.gradle.api.tasks.TaskProvider
+import org.gradle.api.GradleException
 import java.io.File
-import java.net.URI
 import java.security.MessageDigest
 
-/**
- * Custom Gradle plugin for automated Hytale server testing.
- * 
- * Usage:
- *   runHytale {
- *       jarUrl = "https://example.com/hytale-server.jar"
- *   }
- *   
- *   ./gradlew runServer
- */
-open class RunHytalePlugin : Plugin<Project> {
+class RunHytalePlugin : Plugin<Project> {
     override fun apply(project: Project) {
-        // Create extension for configuration
-        val extension = project.extensions.create("runHytale", RunHytaleExtension::class.java)
+        // MUST match root: runHytale { ... }
+        val ext = project.extensions.create("runHytale", HytaleRunExtension::class.java, project)
 
-        // Register the runServer task
-        val runTask: TaskProvider<RunServerTask> = project.tasks.register(
-            "runServer", 
-            RunServerTask::class.java
-        ) {
-            jarUrl.set(extension.jarUrl)
+        // Use the simplest registration style to avoid Kotlin DSL type inference issues
+        project.tasks.create("runServer", RunHytaleTask::class.java).apply {
             group = "hytale"
-            description = "Downloads and runs the Hytale server with your plugin"
-        }
+            description = "Runs the Hytale server in a sandbox and copies the plugin jar if present."
 
-        // Make runServer depend on shadowJar (build plugin first)
-        project.tasks.findByName("shadowJar")?.let {
-            runTask.configure {
-                dependsOn(it)
-            }
+            serverDir.set(ext.serverDir)
+            serverJarRelativePath.set(ext.serverJarRelativePath)
+            pluginJar.set(ext.pluginJar)
         }
     }
 }
 
-/**
- * Extension for configuring the RunHytale plugin.
- */
-open class RunHytaleExtension {
-    var jarUrl: String = "https://example.com/hytale-server.jar"
+open class HytaleRunExtension(project: Project) {
+    val serverDir: Property<String> = project.objects.property(String::class.java)
+
+    // Relative to serverDir/Server/
+    val serverJarRelativePath: Property<String> =
+        project.objects.property(String::class.java).convention("HytaleServer.jar")
+
+    /**
+     * Where the built plugin jar should be.
+     * You can override in root build.gradle.kts if you want.
+     */
+    val pluginJar: RegularFileProperty =
+        project.objects.fileProperty().convention(
+            project.layout.buildDirectory.file("libs/${project.name}-${project.version}.jar")
+        )
 }
 
-/**
- * Task that downloads, sets up, and runs a Hytale server with the plugin.
- */
-open class RunServerTask : DefaultTask() {
+abstract class RunHytaleTask : DefaultTask() {
 
-    @Input
-    val jarUrl = project.objects.property(String::class.java)
+    @get:Input
+    abstract val serverDir: Property<String>
+
+    @get:Input
+    abstract val serverJarRelativePath: Property<String>
+
+    // IMPORTANT: DO NOT mark as @InputFile. We don't want Gradle validation to fail if it doesn't exist.
+    @get:Internal
+    abstract val pluginJar: RegularFileProperty
 
     @TaskAction
-    fun run() {
-        // Create directories
-        val runDir = File(project.projectDir, "run").apply { mkdirs() }
-        val pluginsDir = File(runDir, "plugins").apply { mkdirs() }
-        val jarFile = File(runDir, "server.jar")
+    fun runServer() {
+        val srcRoot = project.file(serverDir.get()).canonicalFile
+        if (!srcRoot.exists() || !srcRoot.isDirectory) {
+            throw GradleException("serverDir is not a directory: ${srcRoot.absolutePath}")
+        }
 
-        // Cache directory for downloaded server JARs
-        val cacheDir = File(
-            project.layout.buildDirectory.asFile.get(), 
-            "hytale-cache"
-        ).apply { mkdirs() }
+        val srcServerDir = File(srcRoot, "Server")
+        val srcAssetsDir = File(srcRoot, "HytaleAssets")
 
-        // Compute hash of URL for caching
-        val urlHash = MessageDigest.getInstance("SHA-256")
-            .digest(jarUrl.get().toByteArray())
-            .joinToString("") { "%02x".format(it) }
-        val cachedJar = File(cacheDir, "$urlHash.jar")
+        val srcJar = File(srcServerDir, serverJarRelativePath.get())
+        if (!srcJar.exists()) {
+            throw GradleException("Server jar not found: ${srcJar.absolutePath}")
+        }
 
-        // Download server JAR if not cached
-        if (!cachedJar.exists()) {
-            println("Downloading Hytale server from ${jarUrl.get()}")
-            try {
-                URI.create(jarUrl.get()).toURL().openStream().use { input ->
-                    cachedJar.outputStream().use { output ->
-                        input.copyTo(output)
-                    }
-                }
-                println("Server JAR downloaded and cached")
-            } catch (e: Exception) {
-                println("ERROR: Failed to download server JAR")
-                println("Make sure the jarUrl in build.gradle.kts is correct")
-                println("Error: ${e.message}")
-                return
+        // Fingerprint: only use jar + assets manifest timestamps (fast + stable)
+        val manifest = File(srcAssetsDir, "manifest.json")
+        val fingerprint = buildString {
+            appendLine(srcJar.absolutePath)
+            appendLine(srcJar.length())
+            appendLine(srcJar.lastModified())
+            appendLine(srcAssetsDir.exists())
+            appendLine(manifest.exists())
+            if (manifest.exists()) {
+                appendLine(manifest.length())
+                appendLine(manifest.lastModified())
             }
+        }
+
+        val sandboxKey = sha1Hex(fingerprint).take(12)
+        val sandboxRoot = File(project.layout.buildDirectory.get().asFile, "hytale-sandbox/$sandboxKey")
+        val stamp = File(sandboxRoot, ".stamp")
+
+        val forceSync = project.hasProperty("forceSync")
+        val needSync = forceSync || !stamp.exists() || stamp.readText() != fingerprint
+
+        if (needSync) {
+            logger.lifecycle("Sandbox missing/outdated. Syncing into: ${sandboxRoot.absolutePath}")
+            syncDir(srcRoot, sandboxRoot, ignoreNames = setOf(".gradle", "build"))
+            stamp.parentFile.mkdirs()
+            stamp.writeText(fingerprint)
+            logger.lifecycle("Sandbox sync complete")
         } else {
-            println("Using cached server JAR")
+            logger.lifecycle("Sandbox up-to-date — skipping sync: ${sandboxRoot.absolutePath}")
         }
 
-        // Copy server JAR to run directory
-        cachedJar.copyTo(jarFile, overwrite = true)
+        // Copy plugin jar if it exists
+        val pluginFile = pluginJar.orNull?.asFile
+        if (pluginFile != null && pluginFile.exists()) {
+            val pluginsDir = File(sandboxRoot, "plugins")
+            pluginsDir.mkdirs()
+            val dst = File(pluginsDir, pluginFile.name)
+            pluginFile.copyTo(dst, overwrite = true)
 
-        // Copy plugin JAR to plugins folder
-        project.tasks.findByName("shadowJar")?.outputs?.files?.firstOrNull()?.let { shadowJar ->
-            val targetFile = File(pluginsDir, shadowJar.name)
-            shadowJar.copyTo(targetFile, overwrite = true)
-            println("Plugin copied to: ${targetFile.absolutePath}")
-        } ?: run {
-            println("WARNING: Could not find shadowJar output")
+            // REMOVE THIS LINE (can also trigger Negative time depending on source timestamp)
+            // dst.setLastModified(pluginFile.lastModified())
+
+            logger.lifecycle("Plugin copied to: ${dst.absolutePath}")
+        } else {
+            logger.lifecycle("No plugin jar found yet (ok). Looked for: ${pluginFile?.absolutePath}")
         }
 
-        println("Starting Hytale server...")
-        println("Press Ctrl+C to stop the server")
+        val sandboxServerDir = File(sandboxRoot, "Server")
+        val sandboxJar = File(sandboxServerDir, serverJarRelativePath.get())
+        if (!sandboxJar.exists()) {
+            throw GradleException("Sandbox server jar missing: ${sandboxJar.absolutePath} (try -PforceSync)")
+        }
 
-        // Check if debug mode is enabled
-        val debugMode = project.hasProperty("debug")
+        logger.lifecycle("Starting Hytale server in new console window...")
+
         val javaArgs = mutableListOf<String>()
-        
-        if (debugMode) {
-            javaArgs.add("-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=5005")
-            println("Debug mode enabled. Connect debugger to port 5005")
-        }
-        
-        javaArgs.addAll(listOf("-jar", jarFile.name))
 
-        // Start the server process
-        val process = ProcessBuilder("java", *javaArgs.toTypedArray())
-            .directory(runDir)
-            .start()
-
-        // Handle graceful shutdown
-        project.gradle.buildFinished {
-            if (process.isAlive) {
-                println("\nStopping server...")
-                process.destroy()
-            }
+        if (project.hasProperty("debug")) {
+            javaArgs += "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=5005"
+            logger.lifecycle("Debug enabled on port 5005")
         }
 
-        // Forward stdout to console
-        Thread {
-            process.inputStream.bufferedReader().useLines { lines ->
-                lines.forEach { println(it) }
-            }
-        }.start()
+        val extraJvmArgs = (project.findProperty("jvmArgs") as? String)
+            ?.split(';')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            .orEmpty()
 
-        // Forward stderr to console
-        Thread {
-            process.errorStream.bufferedReader().useLines { lines ->
-                lines.forEach { System.err.println(it) }
-            }
-        }.start()
+        javaArgs += extraJvmArgs
+        javaArgs += listOf("-jar", sandboxJar.name)
 
-        // Forward stdin to server (for commands)
-        Thread {
-            System.`in`.bufferedReader().useLines { lines ->
-                lines.forEach {
-                    process.outputStream.write((it + "\n").toByteArray())
-                    process.outputStream.flush()
+        // Build the command for the new console window
+        val command = "java ${javaArgs.joinToString(" ")}"
+        
+        // On Windows, use cmd /c start to open a new console window
+        val isWindows = System.getProperty("os.name").lowercase().contains("windows")
+        
+        val args = if (isWindows) {
+            listOf("cmd", "/c", "start", "cmd", "/k", command)
+        } else {
+            // On Unix-like systems, try to detect the terminal emulator
+            listOf("sh", "-c", "xterm -e \"$command\" || gnome-terminal -- bash -c \"$command; exec bash\" || konsole -e \"$command\" || $command")
+        }
+
+        val pb = ProcessBuilder(args)
+            .directory(sandboxServerDir)
+
+        pb.start()
+        
+        logger.lifecycle("Server launched in separate console window")
+        logger.lifecycle("Close the console window to stop the server")
+    }
+
+    private fun syncDir(src: File, dst: File, ignoreNames: Set<String>) {
+        dst.mkdirs()
+        val kids = src.listFiles() ?: return
+        for (s in kids) {
+            if (s.name in ignoreNames) continue
+            val d = File(dst, s.name)
+            if (s.isDirectory) {
+                syncDir(s, d, ignoreNames)
+            } else {
+                val copy =
+                    !d.exists() ||
+                        d.length() != s.length() ||
+                        d.lastModified() != s.lastModified()
+                if (copy) {
+                    d.parentFile?.mkdirs()
+                    s.copyTo(d, overwrite = true)
                 }
             }
-        }.start()
+        }
+    }
 
-        // Wait for server to exit
-        val exitCode = process.waitFor()
-        println("Server exited with code $exitCode")
+    private fun sha1Hex(text: String): String {
+        val md = MessageDigest.getInstance("SHA-1")
+        val bytes = md.digest(text.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { "%02x".format(it) }
     }
 }
+
+
+
+
+
+
+

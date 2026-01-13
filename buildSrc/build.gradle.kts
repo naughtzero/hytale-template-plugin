@@ -14,4 +14,5 @@ gradlePlugin {
 
 repositories {
     mavenCentral()
+    gradlePluginPortal()
 }
